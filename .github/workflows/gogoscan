@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>條碼盤點系統</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        body { padding: 20px; font-family: "Microsoft JhengHei", sans-serif; background-color: #f8f9fa; }
+        .container { max-width: 800px; background: white; padding: 20px; border-radius: 10px; box-shadow: 0 0 10px rgba(0,0,0,0.1); }
+        
+        /* 掃描區域樣式 */
+        #reader { width: 100%; min-height: 300px; background: #000; margin-bottom: 15px; border-radius: 5px; position: relative;}
+        
+        /* 狀態列 */
+        #status-bar { font-weight: bold; margin-bottom: 10px; text-align: center; }
+        .status-idle { color: #6c757d; }
+        .status-scanning { color: #198754; animation: blink 1.5s infinite; }
+        .status-paused { color: #ffc107; }
+
+        @keyframes blink { 50% { opacity: 0.5; } }
+
+        /* 表格樣式 */
+        .count-badge { font-size: 1.1em; }
+        .last-scanned { background-color: #e8f5e9 !important; transition: background-color 1s; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h3 class="text-center mb-3">條碼掃描計數器</h3>
+
+    <div id="status-bar" class="status-idle">目前狀態：待機中</div>
+
+    <div id="reader"></div>
+
+    <div id="error-msg" class="alert alert-danger d-none"></div>
+
+    <div class="row g-2 mb-4">
+        <div class="col-4">
+            <button id="btn-start" class="btn btn-success w-100 py-3" onclick="startScanning()">
+                <i class="bi bi-play-fill"></i> 開始掃描
+            </button>
+        </div>
+        <div class="col-4">
+            <button id="btn-pause" class="btn btn-warning w-100 py-3 text-white" onclick="pauseScanning()" disabled>
+                <i class="bi bi-pause-fill"></i> 暫停
+            </button>
+        </div>
+        <div class="col-4">
+            <button id="btn-finish" class="btn btn-primary w-100 py-3" onclick="finishAndExport()" disabled>
+                <i class="bi bi-file-earmark-excel"></i> 完成並匯出
+            </button>
+        </div>
+    </div>
+
+    <hr>
+
+    <div class="d-flex justify-content-between align-items-center mb-2">
+        <h4>掃描清單 (<span id="total-count">0</span> 項)</h4>
+        <button class="btn btn-sm btn-outline-danger" onclick="clearData()">清空表格</button>
+    </div>
+
+    <table class="table table-bordered table-hover">
+        <thead class="table-dark">
+            <tr>
+                <th>條碼內容 (Barcode)</th>
+                <th style="width: 100px;">數量</th>
+            </tr>
+        </thead>
+        <tbody id="table-body">
+            <tr><td colspan="2" class="text-center text-muted">尚未掃描任何條碼</td></tr>
+        </tbody>
+    </table>
+</div>
+
+<script src="https://unpkg.com/html5-qrcode" type="text/javascript"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+
+<script>
+    // --- 變數宣告 ---
+    let html5QrCode;
+    let scanData = {}; // 格式: { "barcode1": 5, "barcode2": 3 }
+    let lastScannedCode = null;
+    let lastScanTime = 0;
+    let isScanning = false;
+    
+    // --- 初始化 ---
+    window.onload = function() {
+        // 建立掃描器實例 (使用 verbose=false 減少 log)
+        html5QrCode = new Html5Qrcode("reader");
+        renderTable();
+    };
+
+    // --- 核心功能：開始掃描 ---
+    function startScanning() {
+        const errorMsgDiv = document.getElementById('error-msg');
+        errorMsgDiv.classList.add('d-none'); // 隱藏錯誤訊息
+
+        // 設定掃描參數
+        const config = { fps: 10, qrbox: { width: 250, height: 250 }, aspectRatio: 1.0 };
+        
+        // 嘗試啟動主鏡頭 (facingMode: "environment")
+        html5QrCode.start(
+            { facingMode: "environment" }, 
+            config, 
+            onScanSuccess, 
+            onScanFailure
+        ).then(() => {
+            isScanning = true;
+            updateUIState("scanning");
+            console.log("掃描器已啟動");
+        }).catch(err => {
+            console.error("啟動失敗", err);
+            errorMsgDiv.innerText = "無法啟動相機，請確認瀏覽器權限或使用 HTTPS 連線。";
+            errorMsgDiv.classList.remove('d-none');
+        });
+    }
+
+    // --- 核心功能：暫停掃描 ---
+    function pauseScanning() {
+        if (isScanning) {
+            html5QrCode.stop().then(() => {
+                isScanning = false;
+                updateUIState("paused");
+                console.log("掃描已暫停");
+                document.getElementById('reader').innerHTML = ""; // 清除畫面
+            }).catch(err => {
+                console.log("暫停失敗", err);
+            });
+        }
+    }
+
+    // --- 核心功能：掃描成功回呼 ---
+    function onScanSuccess(decodedText, decodedResult) {
+        const currentTime = new Date().getTime();
+
+        // 防重複機制 (2秒內掃到同一個不計數)
+        if (decodedText === lastScannedCode && (currentTime - lastScanTime < 2000)) {
+            return;
+        }
+
+        // 1. 播放音效
+        playBeep();
+
+        // 2. 更新邏輯
+        lastScannedCode = decodedText;
+        lastScanTime = currentTime;
+
+        if (scanData[decodedText]) {
+            scanData[decodedText]++;
+        } else {
+            scanData[decodedText] = 1;
+        }
+
+        // 3. 更新介面
+        renderTable();
+        
+        // 4. 視覺回饋 (閃爍一下表示成功)
+        const readerDiv = document.getElementById('reader');
+        readerDiv.style.border = "5px solid #28a745";
+        setTimeout(() => { readerDiv.style.border = "none"; }, 200);
+    }
+
+    // 忽略掃描過程中的錯誤 (如正在對焦)
+    function onScanFailure(error) {}
+
+    // --- 核心功能：完成並匯出 ---
+    function finishAndExport() {
+        // 先暫停掃描
+        if (isScanning) {
+            pauseScanning();
+        }
+
+        if (Object.keys(scanData).length === 0) {
+            alert("目前沒有任何資料，無法建立表格。");
+            return;
+        }
+
+        // 讓使用者輸入檔名
+        let fileName = prompt("請輸入檔案名稱：", generateDefaultFileName());
+        
+        if (fileName) {
+            // 確保檔名有 .xlsx 後綴
+            if (!fileName.endsWith('.xlsx')) {
+                fileName += '.xlsx';
+            }
+            exportToExcel(fileName);
+        }
+    }
+
+    // --- 輔助功能：產生 Excel ---
+    function exportToExcel(fileName) {
+        const dataForExcel = [];
+        // 將物件轉為陣列
+        for (const [code, qty] of Object.entries(scanData)) {
+            dataForExcel.push({ "條碼內容": code, "數量": qty });
+        }
+
+        const wb = XLSX.utils.book_new();
+        const ws = XLSX.utils.json_to_sheet(dataForExcel);
+        
+        // 設定欄寬 (美觀)
+        const wscols = [ {wch:30}, {wch:10} ];
+        ws['!cols'] = wscols;
+
+        XLSX.utils.book_append_sheet(wb, ws, "盤點結果");
+        XLSX.writeFile(wb, fileName);
+    }
+
+    // --- 輔助功能：更新表格 UI ---
+    function renderTable() {
+        const tbody = document.getElementById('table-body');
+        const totalCountSpan = document.getElementById('total-count');
+        tbody.innerHTML = "";
+
+        const entries = Object.entries(scanData);
+        totalCountSpan.innerText = entries.length;
+
+        if (entries.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="2" class="text-center text-muted">尚未掃描任何條碼</td></tr>';
+            return;
+        }
+
+        // 反轉陣列，讓最新掃描的顯示在最上面
+        // 我們可以把最後掃描的那個特別標記出來
+        const reversedEntries = [...entries].reverse(); 
+
+        reversedEntries.forEach(([code, qty]) => {
+            const isLastScanned = (code === lastScannedCode);
+            const rowClass = isLastScanned ? "last-scanned" : "";
+            
+            const row = `<tr class="${rowClass}">
+                            <td class="align-middle">${code}</td>
+                            <td><span class="badge bg-primary count-badge">${qty}</span></td>
+                         </tr>`;
+            tbody.innerHTML += row;
+        });
+    }
+
+    // --- 輔助功能：狀態管理 ---
+    function updateUIState(state) {
+        const btnStart = document.getElementById('btn-start');
+        const btnPause = document.getElementById('btn-pause');
+        const btnFinish = document.getElementById('btn-finish');
+        const statusBar = document.getElementById('status-bar');
+
+        if (state === "scanning") {
+            btnStart.disabled = true;
+            btnPause.disabled = false;
+            btnFinish.disabled = false;
+            statusBar.innerText = "🟢 正在掃描中... (請對準條碼)";
+            statusBar.className = "status-scanning";
+        } else if (state === "paused") {
+            btnStart.disabled = false;
+            btnStart.innerHTML = '<i class="bi bi-play-fill"></i> 繼續掃描';
+            btnPause.disabled = true;
+            btnFinish.disabled = false;
+            statusBar.innerText = "🟡 已暫停";
+            statusBar.className = "status-paused";
+        } else {
+            // idle
+            statusBar.innerText = "⚪ 待機中";
+            statusBar.className = "status-idle";
+        }
+    }
+
+    // --- 輔助功能：清空資料 ---
+    function clearData() {
+        if(confirm("確定要清空目前所有列表資料嗎？")) {
+            scanData = {};
+            lastScannedCode = null;
+            renderTable();
+        }
+    }
+
+    // --- 輔助功能：音效 ---
+    function playBeep() {
+        try {
+            const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            const oscillator = audioCtx.createOscillator();
+            const gainNode = audioCtx.createGain();
+
+            oscillator.connect(gainNode);
+            gainNode.connect(audioCtx.destination);
+
+            oscillator.type = 'sine';
+            oscillator.frequency.setValueAtTime(1200, audioCtx.currentTime); // 較高頻清脆聲音
+            gainNode.gain.setValueAtTime(0.1, audioCtx.currentTime);
+            
+            oscillator.start();
+            oscillator.stop(audioCtx.currentTime + 0.1);
+        } catch(e) {
+            console.log("Audio play failed"); // 部分瀏覽器限制自動播放
+        }
+    }
+
+    // 產生預設檔名
+    function generateDefaultFileName() {
+        const date = new Date();
+        const mm =String(date.getMonth() + 1).padStart(2, '0');
+        const dd = String(date.getDate()).padStart(2, '0');
+        const hh = String(date.getHours()).padStart(2, '0');
+        const min = String(date.getMinutes()).padStart(2, '0');
+        return `盤點表_${mm}${dd}_${hh}${min}.xlsx`;
+    }
+
+</script>
+
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.5/font/bootstrap-icons.css">
+
+</body>
+</html>
